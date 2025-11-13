@@ -1,0 +1,283 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Real-time Alerts Heatmap</title>
+  <style>
+    :root{
+      --cell-size: 28px;
+      --gap: 4px;
+      --bg: #0f1718;
+      --panel: #0b0f10;
+      --text: #dbe7ee;
+    }
+    body{ margin:12px; font-family:Inter,arial; background:transparent; color:var(--text); }
+    .panel{ background:rgba(11,15,16,0.85); border-radius:8px; padding:12px; box-shadow:0 4px 12px rgba(0,0,0,0.5); }
+    .title{ font-weight:700; font-size:16px; margin-bottom:8px; display:flex; align-items:center; justify-content:space-between;}
+    .legend{ display:flex; gap:8px; align-items:center; font-size:12px;}
+    .legend .item{ display:flex; gap:6px; align-items:center;}
+    .legend .sw { width:18px; height:10px; border-radius:3px; display:inline-block; }
+
+    .heatmap-wrap{ overflow:auto; padding-top:8px; }
+    .grid{ display:grid; grid-template-columns: minmax(120px,120px) repeat(var(--cols), calc(var(--cell-size))); gap: var(--gap); align-items:center; }
+    .grid .header-cell{ font-size:11px; opacity:0.9; text-align:center; padding:4px 2px; }
+    .tank-cell{ font-weight:600; padding-left:8px; font-size:13px; white-space:nowrap; }
+    .cell{
+      width:var(--cell-size); height:var(--cell-size);
+      border-radius:4px; display:flex; align-items:center; justify-content:center;
+      font-size:11px; cursor:pointer; transition:background-color 300ms, transform 150ms;
+      box-shadow: inset 0 -2px 4px rgba(0,0,0,0.25);
+    }
+    .cell:hover{ transform: translateY(-2px); }
+
+    /* color scale */
+    .c-0{ background: rgba(255,255,255,0.02); }
+    .c-1{ background: linear-gradient(180deg,#fff7d6,#ffd76b); } /* low */
+    .c-2{ background: linear-gradient(180deg,#ffd0a0,#ff9a3a); } /* med */
+    .c-3{ background: linear-gradient(180deg,#ff8a6b,#ff4c3a); } /* high */
+    .c-4{ background: linear-gradient(180deg,#ff4c3a,#d40000); box-shadow:0 0 8px rgba(212,0,0,0.6); } /* critical */
+
+    /* tooltip */
+    .tooltip{
+      position: fixed; pointer-events:none; z-index:9999;
+      background: rgba(10,10,10,0.95); color: #fff; padding:8px 10px; border-radius:6px;
+      font-size:12px; box-shadow:0 6px 20px rgba(0,0,0,0.6); display:none;
+    }
+
+    /* small responsive tweaks */
+    @media (max-width:700px){
+      :root{ --cell-size:22px; }
+      .grid{ grid-template-columns: minmax(80px,80px) repeat(var(--cols), calc(var(--cell-size))); }
+      .tank-cell{ font-size:12px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="panel" id="heatmapPanel">
+    <div class="title">
+      <div>Real-Time Alerts Heatmap</div>
+      <div class="legend" id="legend">
+        <div class="item"><span class="sw c-0"></span> none</div>
+        <div class="item"><span class="sw c-1"></span> low</div>
+        <div class="item"><span class="sw c-2"></span> medium</div>
+        <div class="item"><span class="sw c-3"></span> high</div>
+        <div class="item"><span class="sw c-4"></span> critical</div>
+      </div>
+    </div>
+
+    <div class="heatmap-wrap">
+      <div id="grid" class="grid" style="--cols:24;"></div>
+    </div>
+  </div>
+
+  <div class="tooltip" id="tt"></div>
+
+<script>
+/* -------------------------
+   CONFIG
+   ------------------------- */
+const BUCKET_COUNT = 24;     // columns (last 24 hours)
+const UPDATE_INTERVAL_MS = 5000; // UI refresh if polling
+const TANKS = ["T01","T02","T03","T04","T05","T06"]; // default tank order (will be replaced by incoming data if present)
+
+/* -------------------------
+   Utility - Color mapping based on thresholds
+   You can tune thresholds per-asset or globally
+   ------------------------- */
+function severityClass(count){
+  if(count === 0) return 'c-0';
+  if(count <= 3) return 'c-1';
+  if(count <= 8) return 'c-2';
+  if(count <= 15) return 'c-3';
+  return 'c-4';
+}
+
+/* -------------------------
+   Build grid skeleton (header + tank rows)
+   ------------------------- */
+const grid = document.getElementById('grid');
+function buildSkeleton(tanks, bucketCount){
+  grid.innerHTML = '';
+  grid.style.setProperty('--cols', bucketCount);
+
+  // top-left placeholder
+  const placeholder = document.createElement('div');
+  placeholder.className = 'header-cell';
+  placeholder.textContent = ''; // can put "Tank / Time"
+  grid.appendChild(placeholder);
+
+  // column headers (time labels)
+  for(let i=0;i<bucketCount;i++){
+    const h = document.createElement('div');
+    h.className = 'header-cell';
+    h.dataset.col = i;
+    grid.appendChild(h);
+  }
+
+  // rows
+  tanks.forEach(t=> {
+    const tankCell = document.createElement('div');
+    tankCell.className = 'tank-cell';
+    tankCell.textContent = t.label || t.id || t;
+    grid.appendChild(tankCell);
+
+    for(let c=0;c<bucketCount;c++){
+      const cell = document.createElement('div');
+      cell.className = 'cell c-0';
+      cell.dataset.tank = t.id || t;
+      cell.dataset.col = c;
+      cell.dataset.count = 0;
+      cell.title = '';
+      // interactions
+      cell.addEventListener('mouseenter', onCellHover);
+      cell.addEventListener('mousemove', onCellMove);
+      cell.addEventListener('mouseleave', onCellLeave);
+      cell.addEventListener('click', onCellClick);
+      grid.appendChild(cell);
+    }
+  });
+}
+
+/* -------------------------
+   Update the grid from payload
+   payload = { buckets: [...], tanks: [{id,label,counts:[..]}, ...] }
+   ------------------------- */
+function updateGrid(payload){
+  // update column headers with time labels:
+  const headers = grid.querySelectorAll('.header-cell');
+  // headers[0] is placeholder
+  const bucketLabels = payload.buckets || [];
+  for(let i=1;i<headers.length;i++){
+    const idx = i-1;
+    const h = headers[i];
+    const label = bucketLabels[idx] ? new Date(bucketLabels[idx]).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'}) : `-${idx}`;
+    h.textContent = label;
+  }
+
+  // update cells
+  payload.tanks.forEach((tank, rowIndex) => {
+    for(let c=0;c<BUCKET_COUNT;c++){
+      const selector = `.cell[data-tank="${tank.id}"][data-col="${c}"]`;
+      const cell = grid.querySelector(selector);
+      const count = tank.counts[c] || 0;
+      if(!cell) continue;
+      cell.dataset.count = count;
+      // set color class
+      cell.className = 'cell ' + severityClass(count);
+      cell.title = `${tank.label || tank.id}\n${bucketLabels[c] || ''}\nAlarms: ${count}`;
+    }
+  });
+}
+
+/* -------------------------
+   Example simulated data generator (for demo)
+   Replace this by your WebSocket or polling handler.
+   ------------------------- */
+function makeSimulatedPayload(){
+  const now = new Date();
+  const buckets = [];
+  for(let i=0;i<BUCKET_COUNT;i++){
+    const t = new Date(now.getTime() - (BUCKET_COUNT - 1 - i)*60*60*1000);
+    buckets.push(t.toISOString());
+  }
+  const tanks = TANKS.map(id => {
+    const counts = [];
+    for(let i=0;i<BUCKET_COUNT;i++){
+      // random small numbers, with occasional spikes
+      let r = Math.random() < 0.03 ? Math.floor(10 + Math.random()*30) : Math.floor(Math.random()*6);
+      counts.push(r);
+    }
+    return { id, label: id, counts };
+  });
+  return { buckets, tanks };
+}
+
+/* -------------------------
+   Replace or hook this function to use real data:
+   - Option A (recommended): Open a WebSocket to your backend and on message call updateGrid(payload)
+   - Option B: Poll an HTTP endpoint every 5s and call updateGrid(payload)
+   ------------------------- */
+function startDataFeed(){
+  // DEMO: simulated updates
+  setInterval(() => {
+    const payload = makeSimulatedPayload();
+    updateGrid(payload);
+  }, 2000);
+
+  // EXAMPLE WebSocket (uncomment & adapt):
+  /*
+  const ws = new WebSocket('wss://your-backend.example/ws/heatmap');
+  ws.addEventListener('open', ()=> console.log('ws open'));
+  ws.addEventListener('message', ev => {
+    try {
+      const payload = JSON.parse(ev.data);
+      updateGrid(payload);
+    } catch(e){ console.error(e); }
+  });
+  ws.addEventListener('close', ()=> console.log('ws closed'));
+  */
+
+  // EXAMPLE Polling (uncomment & adapt):
+  /*
+  async function poll(){
+    try{
+      const res = await fetch('/api/heatmap/agg');
+      const payload = await res.json();
+      updateGrid(payload);
+    }catch(e){ console.error(e); }
+    setTimeout(poll, UPDATE_INTERVAL_MS);
+  }
+  poll();
+  */
+}
+
+/* -------------------------
+   Event handlers: tooltip + click
+   ------------------------- */
+const tt = document.getElementById('tt');
+
+function onCellHover(e){
+  const cell = e.currentTarget;
+  showTooltip(cell);
+}
+function onCellMove(e){
+  // move tooltip near cursor
+  const x = e.clientX + 10;
+  const y = e.clientY + 12;
+  tt.style.left = x + 'px';
+  tt.style.top = y + 'px';
+}
+function onCellLeave(e){
+  hideTooltip();
+}
+function showTooltip(cell){
+  tt.style.display = 'block';
+  tt.innerHTML = `<strong>${cell.dataset.tank}</strong><br>Bucket:${cell.dataset.col}<br>Alarms: ${cell.dataset.count}`;
+}
+function hideTooltip(){ tt.style.display = 'none'; }
+
+function onCellClick(e){
+  const cell = e.currentTarget;
+  // drill-down: you can call Weincloud API or trigger a panel filter here
+  const tank = cell.dataset.tank;
+  const col = parseInt(cell.dataset.col,10);
+  const count = cell.dataset.count;
+  // Example: emit a custom event so host dashboard can react
+  const payload = { tank, column: col, count };
+  // Optionally open modal or fetch detailed logs
+  console.log('cell clicked', payload);
+  // If Weincloud supports postMessage/bridge, send event here.
+}
+
+/* -------------------------
+   Initialize
+   ------------------------- */
+(function init(){
+  // initial skeleton with default tanks
+  const skeletonTanks = TANKS.map(id=>({ id, label: id }));
+  buildSkeleton(skeletonTanks, BUCKET_COUNT);
+  startDataFeed();
+})();
+</script>
+</body>
+</html>
